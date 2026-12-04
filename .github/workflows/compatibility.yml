@@ -1,6 +1,17 @@
 name: Shell compatibility
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: ['**']   # tags are tested by the release workflow
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to test (default: the triggering ref)'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -17,6 +28,8 @@ jobs:
         shell: ${{ matrix.shell }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Make native OpenSSL available
         run: |
           $openssl = 'C:\Program Files\OpenSSL\bin'
@@ -46,6 +59,8 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends bash openssl openssh-client python3 ca-certificates git
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Check Bash syntax
         run: bash -n src/certKeys src/LScriptLibV1.sh
       - name: Run compatibility tests
@@ -59,6 +74,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Check system Bash syntax
         run: /bin/bash -n src/certKeys src/LScriptLibV1.sh
       - name: Run compatibility tests with system Bash

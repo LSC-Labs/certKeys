@@ -1,0 +1,86 @@
+name: Publish release
+
+# Pushing a tag like v0.2.3.0 builds, tests and publishes the GitHub release.
+# For an existing tag, start this workflow manually and enter the tag.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag, e.g. v0.2.3.0'
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # Release notes come from the triggering ref (main for manual runs),
+      # the release files are built from the tag itself.
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          path: build
+
+      - name: Check tag and script versions
+        working-directory: build
+        run: |
+          if ! [[ $TAG =~ ^v[0-9]+(\.[0-9]+)+$ ]]; then
+            echo "::error::Tag must look like v0.2.3.0: $TAG"; exit 1
+          fi
+          version=${TAG#v}
+          bash_version=$(sed -n 's/^Prog_Version=//p' src/certKeys)
+          ps_version=$(sed -n "s/^\$Prog_Version = '\(.*\)'\$/\1/p" src/certKeys.ps1)
+          if [ "$bash_version" != "$version" ] || [ "$ps_version" != "$version" ]; then
+            echo "::error::Tag $TAG does not match script versions (bash $bash_version, PowerShell $ps_version)"; exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build standalone executable
+        working-directory: build
+        run: python3 scripts/build.py
+      - name: Check bundled Bash syntax
+        working-directory: build
+        run: bash -n release/certKeys
+      - name: Test standalone executable
+        working-directory: build
+        run: python3 tests/test_compatibility.py release/certKeys
+
+      - name: Compose release notes
+        run: |
+          notes="$RUNNER_TEMP/notes.md"
+          if [ -f ".github/release-notes/$VERSION.md" ]; then
+            cat ".github/release-notes/$VERSION.md" > "$notes"
+          else
+            printf '## Changes\nSee the commit history for %s.\n' "$TAG" > "$notes"
+          fi
+          cat >> "$notes" <<'EOF'
+
+          ## Downloads
+          - **Linux/macOS/Windows Unix shells:** download `certKeys`.
+          - **Native Windows:** download **both `certKeys.ps1` and `certKeys.bat`** into the same folder. Add that folder to PATH and run `certKeys help` in cmd.exe; in PowerShell, use `certKeys.bat help`.
+          - Windows requires native OpenSSL and Windows OpenSSH Client. The launcher sets execution policy only for its PowerShell process; Group Policy may still restrict execution.
+
+          See the repository READMEs for installation and platform-specific requirements.
+          EOF
+
+      - name: Publish GitHub release
+        working-directory: build
+        run: |
+          files=(release/certKeys release/certKeys.ps1 release/certKeys.bat)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber
+          else
+            gh release create "$TAG" "${files[@]}" --verify-tag \
+              --title "$VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

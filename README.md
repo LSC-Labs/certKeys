@@ -261,9 +261,14 @@ a command uses. With RSA and `-context work`, the following files are used:
 | `~/.ssh/id@work_rsa.pub.pem` | Public key in PEM format |
 | `~/.ssh/config` | Local SSH configuration with host aliases |
 
-Without `-context`, the lowercase computer name is used. With `-default`, the
+The filename follows the pattern `<id>@<context>_<algorithm>`. With
+`-id DRLiebl -context work`, for example, `DRLiebl@work_rsa` is used. If only one
+of the two is given, `id` takes the place of the missing part.
+
+Without `-context` and `-id`, the key is the plain default key `id_rsa`.
+With `-default`, the
 selected files are `id_rsa`, `id_rsa.pub`, and `id_rsa.pub.pem` instead; any
-additional `-context` parameter is ignored.
+additional `-context` or `-id` parameter is ignored.
 
 The context is not derived from the target server. Subsequent commands must
 therefore use the same context that was used to create the key.
@@ -272,8 +277,8 @@ therefore use the same context that was used to create the key.
 
 ### `-context <name>`
 
-Selects a key context. The default is the lowercase computer name. The filename
-is `id@<name>_<algorithm>`.
+Selects a key context. By default there is no context. The filename is
+`<id>@<name>_<algorithm>`; without `-id` it is `id@<name>_<algorithm>`.
 
 Available with `createKeys`, `createPublicKeys`, `getPublicSSHKey`,
 `makeKeyAsDefault`, `storeKeyAt`, and `createConfigEntry`.
@@ -283,9 +288,23 @@ certKeys createKeys -context project-a
 certKeys getPublicSSHKey -context project-a -target /tmp
 ```
 
-Always supply a name. A standalone `-context` does not select the computer name;
-it currently results in an empty context in the filename. This parameter has no
+A standalone `-context` without a name is the same as omitting it. This parameter has no
 effect on `list`, `removeConfigEntry`, `showConfig`, or the synchronisation commands.
+
+### `-id <name>`
+
+Sets the identity part (before the `@`) of the filename, for example the name of
+the network the computer belongs to. Without `-id`, `id` is used. Use a name without whitespace, `@`, or
+path separators.
+
+Available with the same commands as `-context`; ignored with `-default`.
+
+```sh
+certKeys createKeys -context work -id DRLiebl    # ~/.ssh/DRLiebl@work_rsa
+certKeys createKeys -id tuAnsible                # ~/.ssh/tuAnsible@id_rsa
+certKeys createKeys -context work                # ~/.ssh/id@work_rsa
+certKeys createKeys                              # ~/.ssh/id_rsa
+```
 
 ### `-default [1|0]`
 
@@ -379,6 +398,22 @@ ssh work-ssh
 An alias does not select a key context. Also supply the appropriate value of
 `-context` or use `-default`.
 
+### `--dry-run`
+
+Shows what a command would do without changing anything: no keys, directories,
+config entries, or copies are created, and nothing is sent to a server.
+Every planned action is printed with the prefix `[DRY-RUN]`, including the exact
+`openssl`, `ssh-keygen`, `cp`, `chmod`, and `ssh-copy-id` calls and the `Host`
+block that would be written to `~/.ssh/config`. Questions are not asked; their
+default answer is used and shown. `-dry-run` with a single dash works as well.
+
+Put the switch after the command:
+
+```sh
+certKeys createKeys -context work -id DRLiebl --dry-run
+certKeys storeKeyAt -context work -target alice@server.example.com --dry-run
+```
+
 ### `-trace [1|0]`
 
 Enables additional diagnostic output on standard error. Without a value,
@@ -402,7 +437,7 @@ certKeys list
 Lists the full paths of readable private key files directly in the user's SSH
 directory: `$HOME/.ssh` in the Bash edition, `%USERPROFILE%\.ssh` in the native
 Windows edition. Both default and context keys are listed, including custom
-filenames and hidden files. `-context`, `-default`, and `-algorithm` do not filter
+filenames and hidden files. `-context`, `-id`, `-default`, and `-algorithm` do not filter
 the list.
 
 Files are identified by their first-line OpenSSH or PEM private-key header
@@ -459,7 +494,7 @@ prompt.
 If the default key is missing, the program then offers to copy the new key pair
 to the default filenames as well. This prompt also defaults to `Y`.
 
-Parameters: `-context`, `-default`, `-algorithm`, `-keybits`, `-force`, `-trace`.
+Parameters: `-context`, `-id`, `-default`, `-algorithm`, `-keybits`, `-force`, `-trace`.
 
 ### `createPublicKeys` – Regenerate public keys
 
@@ -475,7 +510,7 @@ useful, for example, after losing a public key file.
 If the private key is missing, the program runs the `createKeys` procedure
 instead, including its confirmation prompts.
 
-Parameters: `-context`, `-default`, `-algorithm`, `-trace`; `-keybits` when a
+Parameters: `-context`, `-id`, `-default`, `-algorithm`, `-trace`; `-keybits` when a
 private key needs to be generated.
 
 ### `getPublicSSHKey` – Export a public SSH key
@@ -494,7 +529,7 @@ Existing destination files may be replaced by `cp`.
 Neither the private key nor the PEM export is copied. If the public SSH file
 is missing, a message is displayed; this command does not generate it.
 
-Parameters: `-context`, `-default`, `-algorithm`, `-target`, `-trace`.
+Parameters: `-context`, `-id`, `-default`, `-algorithm`, `-target`, `-trace`.
 
 ### `makeKeyAsDefault` – Use a context key as the default
 
@@ -510,7 +545,7 @@ Existing default files are replaced without confirmation; `-force` is not
 required. The context files are retained. If `-default` is already selected,
 no copy is needed and no change is made.
 
-Parameters: `-context`, `-default`, `-algorithm`, `-trace`.
+Parameters: `-context`, `-id`, `-default`, `-algorithm`, `-trace`.
 
 ### `storeKeyAt` – Transfer a public key to a server
 
@@ -531,7 +566,7 @@ entry; the default is `Y`. If confirmed, `createConfigEntry` is called with the
 selected target, context, and alias. You can then connect using, for example,
 `ssh workserver`.
 
-Parameters: `-target`, `-context`, `-default`, `-algorithm`, `-alias`, `-trace`;
+Parameters: `-target`, `-context`, `-id`, `-default`, `-algorithm`, `-alias`, `-trace`;
 `-keybits` when a private key needs to be generated.
 
 ### `createConfigEntry` – Create or replace an SSH alias
@@ -556,7 +591,7 @@ key does not need to exist yet; this command does not generate or transfer keys.
 For a target without `user@`, such as `server.example.com`, no `User` value is
 written. SSH determines the user from its other settings or the local username.
 
-Parameters: `-target`, `-alias`, `-context`, `-default`, `-algorithm`, `-trace`.
+Parameters: `-target`, `-alias`, `-context`, `-id`, `-default`, `-algorithm`, `-trace`.
 
 ### `removeConfigEntry` – Remove an SSH alias
 
@@ -599,8 +634,9 @@ cd /mnt/c/Users/MyName
 certKeys syncKeysToWindows
 ```
 
-Copies all regular files whose names start with `id` from `$HOME/.ssh` to
-`./.ssh`. This includes private and public keys for all contexts, as well as
+Copies all regular key files from `$HOME/.ssh` to `./.ssh`: files whose names
+start with `id` or end with `_<algorithm>`, `_<algorithm>.pub`, or
+`_<algorithm>.pub.pem`. This includes private and public keys for all contexts, as well as
 default files. Existing destination files with the same names are replaced
 without confirmation.
 
@@ -609,7 +645,7 @@ Destination blocks with matching aliases are replaced; additional destination
 entries are retained. This synchronises host entries rather than copying all
 global SSH settings.
 
-`-context`, `-default`, and `-target` do not select a subset or different
+`-context`, `-id`, `-default`, and `-target` do not select a subset or different
 directories here. The Windows destination is always `.ssh` in the working
 directory. This command does not configure Windows file permissions.
 
@@ -623,15 +659,15 @@ cd /mnt/c/Users/MyName
 certKeys syncKeysFromWindows
 ```
 
-Copies all regular files whose names start with `id` from `./.ssh` to
+Copies the same key files (see `syncKeysToWindows`) from `./.ssh` to
 `$HOME/.ssh`. Missing local key directories are created. Key files receive
-permissions `600`; files with `pub` in their names then receive `644`.
+permissions `600`; public keys (`.pub`, `.pub.pem`) receive `644`.
 
 Host entries from `./.ssh/config` are merged into the local configuration.
 Matching local alias blocks and key files with the same names are replaced
 without confirmation. Additional local files and host entries are not deleted.
 
-Here too, `-context`, `-default`, and `-target` do not filter files or select
+Here too, `-context`, `-id`, `-default`, and `-target` do not filter files or select
 paths. In MSYS/Git Bash and Cygwin, use the Windows profile path valid in that
 shell instead of the WSL path. `$HOME/.ssh` and `./.ssh` must be different
 directories. In Git Bash in particular, `$HOME` may already be the Windows

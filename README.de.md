@@ -275,9 +275,14 @@ Schlüsselpaar ein Befehl verwendet. Bei RSA und `-context arbeit` entstehen:
 | `~/.ssh/id@arbeit_rsa.pub.pem` | Öffentlicher Schlüssel im PEM-Format |
 | `~/.ssh/config` | Lokale SSH-Konfiguration mit Host-Aliasen |
 
-Ohne `-context` wird der kleingeschriebene Rechnername verwendet. Mit `-default`
+Der Dateiname folgt dem Muster `<ID>@<Kontext>_<Algorithmus>`. Mit
+`-id DRLiebl -context arbeit` entsteht zum Beispiel `DRLiebl@arbeit_rsa`. Ist nur
+einer der beiden Teile angegeben, steht `id` an der Stelle des fehlenden Teils.
+
+Ohne `-context` und `-id` ist es der normale Standardschlüssel `id_rsa`.
+Mit `-default`
 werden stattdessen `id_rsa`, `id_rsa.pub` und `id_rsa.pub.pem` ausgewählt; ein
-zusätzlich angegebenes `-context` wird dann ignoriert.
+zusätzlich angegebenes `-context` oder `-id` wird dann ignoriert.
 
 Der Kontext wird nicht aus dem Zielserver abgeleitet. Bei späteren Aufrufen muss
 also derselbe Kontext verwendet werden, mit dem der Schlüssel erstellt wurde.
@@ -286,8 +291,9 @@ also derselbe Kontext verwendet werden, mit dem der Schlüssel erstellt wurde.
 
 ### `-context <Name>`
 
-Wählt den Kontext eines Schlüssels aus. Standard ist der Rechnername in
-Kleinschreibung. Der Dateiname lautet `id@<Name>_<Algorithmus>`.
+Wählt den Kontext eines Schlüssels aus. Standardmäßig gibt es keinen Kontext.
+Der Dateiname lautet `<ID>@<Name>_<Algorithmus>`, ohne `-id` also
+`id@<Name>_<Algorithmus>`.
 
 Verwendbar mit `createKeys`, `createPublicKeys`, `getPublicSSHKey`,
 `makeKeyAsDefault`, `storeKeyAt` und `createConfigEntry`.
@@ -297,10 +303,24 @@ certKeys createKeys -context projekt-a
 certKeys getPublicSSHKey -context projekt-a -target /tmp
 ```
 
-Immer einen Namen angeben. Ein alleinstehendes `-context` wählt keinen
-Rechnernamen aus, sondern führt derzeit zu einem leeren Kontext im Dateinamen.
+Ein alleinstehendes `-context` ohne Namen entspricht dem Weglassen.
 Bei `list`, `removeConfigEntry`, `showConfig` und den Synchronisierungsbefehlen hat dieser
 Parameter keine Wirkung.
+
+### `-id <Name>`
+
+Legt den ID-Teil (vor dem `@`) des Dateinamens fest, etwa den Namen des
+Netzwerks, zu dem der Rechner gehört. Ohne `-id` wird `id` verwendet. Den Namen ohne Leerzeichen, `@` oder
+Pfadtrennzeichen angeben.
+
+Verwendbar mit denselben Befehlen wie `-context`; mit `-default` wird er ignoriert.
+
+```sh
+certKeys createKeys -context arbeit -id DRLiebl  # ~/.ssh/DRLiebl@arbeit_rsa
+certKeys createKeys -id tuAnsible                # ~/.ssh/tuAnsible@id_rsa
+certKeys createKeys -context arbeit              # ~/.ssh/id@arbeit_rsa
+certKeys createKeys                              # ~/.ssh/id_rsa
+```
 
 ### `-default [1|0]`
 
@@ -395,6 +415,24 @@ ssh arbeit-ssh
 Ein Alias wählt keinen Schlüsselkontext aus. Dafür muss zusätzlich der passende
 Wert von `-context` oder `-default` angegeben werden.
 
+### `--dry-run`
+
+Zeigt, was ein Befehl tun würde, ohne etwas zu verändern: Es werden keine
+Schlüssel, Verzeichnisse, Konfigurationseinträge oder Kopien angelegt, und nichts
+wird an einen Server übertragen. Jede geplante Aktion wird mit dem Präfix
+`[DRY-RUN]` ausgegeben, einschließlich der genauen Aufrufe von `openssl`,
+`ssh-keygen`, `cp`, `chmod` und `ssh-copy-id` sowie des `Host`-Blocks, der in
+`~/.ssh/config` geschrieben würde. Rückfragen entfallen; ihre Standardantwort
+wird verwendet und angezeigt. `-dry-run` mit einfachem Bindestrich funktioniert
+ebenfalls.
+
+Den Schalter nach dem Befehl angeben:
+
+```sh
+certKeys createKeys -context arbeit -id DRLiebl --dry-run
+certKeys storeKeyAt -context arbeit -target alice@server.example.com --dry-run
+```
+
 ### `-trace [1|0]`
 
 Aktiviert zusätzliche Diagnoseausgaben auf dem Standardfehlerkanal. Ohne Wert
@@ -419,7 +457,7 @@ Listet die vollständigen Pfade lesbarer privater Schlüsseldateien direkt im
 SSH-Verzeichnis des Benutzers auf: `$HOME/.ssh` in der Bash-Variante,
 `%USERPROFILE%\.ssh` in der nativen Windows-Variante. Standard- und
 Kontextschlüssel werden ebenso erfasst wie eigene Dateinamen und versteckte
-Dateien. `-context`, `-default` und `-algorithm` filtern die Liste nicht.
+Dateien. `-context`, `-id`, `-default` und `-algorithm` filtern die Liste nicht.
 
 Die Erkennung erfolgt anhand der ersten Zeile mit einem OpenSSH- oder
 PEM-Private-Key-Header (OpenSSH, RSA, DSA, EC, PKCS#8 oder verschlüsseltes PKCS#8).
@@ -480,7 +518,7 @@ sie übersprungen.
 Fehlt der Standardschlüssel, kann anschließend das neue Schlüsselpaar zusätzlich
 auf die Standarddateinamen kopiert werden. Auch hier ist die Vorgabe `Y`.
 
-Parameter: `-context`, `-default`, `-algorithm`, `-keybits`, `-force`, `-trace`.
+Parameter: `-context`, `-id`, `-default`, `-algorithm`, `-keybits`, `-force`, `-trace`.
 
 ### `createPublicKeys` – Öffentliche Schlüssel erneut erzeugen
 
@@ -497,7 +535,7 @@ Schlüssel bleibt unverändert. Das ist beispielsweise nach dem Verlust einer
 Fehlt der private Schlüssel, wird stattdessen der Ablauf von `createKeys`
 ausgeführt, einschließlich der dortigen Rückfragen.
 
-Parameter: `-context`, `-default`, `-algorithm`, `-trace`; `-keybits` bei einer
+Parameter: `-context`, `-id`, `-default`, `-algorithm`, `-trace`; `-keybits` bei einer
 notwendigen Neuerzeugung des privaten Schlüssels.
 
 ### `getPublicSSHKey` – Öffentlichen SSH-Schlüssel exportieren
@@ -517,7 +555,7 @@ Der private Schlüssel und der PEM-Export werden nicht mitkopiert. Fehlt die
 öffentliche SSH-Datei, wird eine Meldung ausgegeben; der Befehl erzeugt sie nicht
 selbst.
 
-Parameter: `-context`, `-default`, `-algorithm`, `-target`, `-trace`.
+Parameter: `-context`, `-id`, `-default`, `-algorithm`, `-target`, `-trace`.
 
 ### `makeKeyAsDefault` – Kontextschlüssel als Standard übernehmen
 
@@ -533,7 +571,7 @@ Vorhandene Standarddateien werden ohne Rückfrage ersetzt; `-force` ist dafür
 nicht nötig. Die Kontextdateien bleiben erhalten. Wird bereits `-default`
 verwendet, ist keine Kopie notwendig und es erfolgt keine Änderung.
 
-Parameter: `-context`, `-default`, `-algorithm`, `-trace`.
+Parameter: `-context`, `-id`, `-default`, `-algorithm`, `-trace`.
 
 ### `storeKeyAt` – Öffentlichen Schlüssel auf einen Server übertragen
 
@@ -554,7 +592,7 @@ werden soll; die Vorgabe ist `Y`. Bei Bestätigung wird `createConfigEntry` mit
 dem gewählten Ziel, Kontext und Alias verwendet. Danach kann die Verbindung
 beispielsweise mit `ssh arbeitsserver` aufgebaut werden.
 
-Parameter: `-target`, `-context`, `-default`, `-algorithm`, `-alias`, `-trace`;
+Parameter: `-target`, `-context`, `-id`, `-default`, `-algorithm`, `-alias`, `-trace`;
 `-keybits` bei einer notwendigen Neuerzeugung des privaten Schlüssels.
 
 ### `createConfigEntry` – SSH-Alias anlegen oder ersetzen
@@ -581,7 +619,7 @@ Bei einem Ziel ohne `benutzer@`, etwa `server.example.com`, wird kein `User`-Wer
 eingetragen. SSH ermittelt den Benutzer dann aus seinen übrigen Einstellungen
 beziehungsweise dem lokalen Benutzernamen.
 
-Parameter: `-target`, `-alias`, `-context`, `-default`, `-algorithm`, `-trace`.
+Parameter: `-target`, `-alias`, `-context`, `-id`, `-default`, `-algorithm`, `-trace`.
 
 ### `removeConfigEntry` – SSH-Alias entfernen
 
@@ -624,8 +662,9 @@ cd /mnt/c/Users/MeinName
 certKeys syncKeysToWindows
 ```
 
-Kopiert alle regulären Dateien mit dem Namensanfang `id` aus `$HOME/.ssh` nach
-`./.ssh`. Das umfasst private und öffentliche Schlüssel aller Kontexte, ebenso
+Kopiert alle regulären Schlüsseldateien aus `$HOME/.ssh` nach `./.ssh`: Dateien,
+deren Name mit `id` beginnt oder auf `_<Algorithmus>`, `_<Algorithmus>.pub` bzw.
+`_<Algorithmus>.pub.pem` endet. Das umfasst private und öffentliche Schlüssel aller Kontexte, ebenso
 Standarddateien. Vorhandene gleichnamige Zieldateien werden ohne Rückfrage ersetzt.
 
 Die `Host`-Einträge aus der Unix-Konfiguration werden in `./.ssh/config`
@@ -633,7 +672,7 @@ Die `Host`-Einträge aus der Unix-Konfiguration werden in `./.ssh/config`
 im Ziel bleiben erhalten. Es handelt sich um einen Abgleich der Host-Einträge,
 keine vollständige Kopie sämtlicher globaler SSH-Einstellungen.
 
-`-context`, `-default` und `-target` wählen hier keine Teilmenge oder andere
+`-context`, `-id`, `-default` und `-target` wählen hier keine Teilmenge oder andere
 Verzeichnisse aus. Die Windows-Zielseite ist immer `.ssh` im Arbeitsverzeichnis.
 Windows-Dateiberechtigungen werden durch diesen Befehl nicht eingerichtet.
 
@@ -647,17 +686,17 @@ cd /mnt/c/Users/MeinName
 certKeys syncKeysFromWindows
 ```
 
-Kopiert alle regulären Dateien mit dem Namensanfang `id` aus `./.ssh` nach
-`$HOME/.ssh`. Fehlende lokale Schlüsselverzeichnisse werden angelegt.
-Schlüsseldateien erhalten die Rechte `600`; Dateien mit `pub` im Namen erhalten
-anschließend `644`.
+Kopiert dieselben Schlüsseldateien (siehe `syncKeysToWindows`) aus `./.ssh`
+nach `$HOME/.ssh`. Fehlende lokale Schlüsselverzeichnisse werden angelegt.
+Schlüsseldateien erhalten die Rechte `600`; öffentliche Schlüssel (`.pub`,
+`.pub.pem`) erhalten `644`.
 
 Die Host-Einträge aus `./.ssh/config` werden in die lokale Konfiguration
 übernommen. Passende lokale Aliasblöcke und gleichnamige Schlüsseldateien werden
 ohne Rückfrage ersetzt. Zusätzliche lokale Dateien und Host-Einträge werden
 nicht gelöscht.
 
-Auch hier wirken `-context`, `-default` und `-target` nicht als Filter oder
+Auch hier wirken `-context`, `-id`, `-default` und `-target` nicht als Filter oder
 Pfadauswahl. In MSYS/Git Bash und Cygwin ist statt des WSL-Pfades der dort gültige
 Pfad zum Windows-Profil zu verwenden. `$HOME/.ssh` und `./.ssh` müssen verschiedene
 Verzeichnisse sein; insbesondere bei Git Bash kann `$HOME` bereits das

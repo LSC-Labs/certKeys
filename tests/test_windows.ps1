@@ -31,7 +31,11 @@ try {
     $KeyLocation = Join-Path $root 'home with spaces/.ssh'
     $ConfigFile = Join-Path $KeyLocation 'config'
     $Algorithm = 'rsa'; $KeyBits = '1024'
-    $KeyName = 'id@windows-test_rsa'
+    $KeyName = Get-KeyFileName 'windows-test' '' 'rsa'
+    Assert ($KeyName -eq 'id@windows-test_rsa') 'Wrong context key name'
+    Assert ((Get-KeyFileName '' 'NetName' 'rsa') -eq 'NetName@id_rsa') 'Wrong key name without context'
+    Assert ((Get-KeyFileName 'work' 'NetName' 'rsa') -eq 'NetName@work_rsa') 'Wrong key name with id and context'
+    Assert ((Get-KeyFileName '' '' 'rsa') -eq 'id_rsa') 'Wrong default key name'
     $PrivateKey = Join-Path $KeyLocation $KeyName
     $DefaultKey = Join-Path $KeyLocation 'id_rsa'
     $Options = @{ force = '1' }
@@ -117,6 +121,19 @@ try {
     Assert (($config -split 'Host host-only')[1] -notmatch 'User ') 'Host-only entry has a user'
     $parsed = (Invoke-Native 'ssh' @('-G','-F',$ConfigFile,'host-only')) -join "`n"
     Assert ($parsed -match 'hostname host-only.example') 'OpenSSH rejects generated config'
+    $before = [IO.File]::ReadAllText($ConfigFile)
+    $Options = @{ target = 'dave@first.example'; alias = 'first'; 'dry-run' = '1' }
+    $dry = (Add-ConfigEntry 6>&1) -join "`n"
+    Assert ($dry -match 'would replace entry "Host first"' -and $dry -match 'User          dave') 'Dry-run config entry output'
+    $Options = @{ alias = 'first'; 'dry-run' = '1' }
+    Assert (((Remove-ConfigEntry 6>&1) -join "`n") -match 'would remove entry "Host first"') 'Dry-run remove output'
+    $savedKey = $PrivateKey; $PrivateKey = Join-Path $KeyLocation 'id@dry_rsa'
+    $Options = @{ force = '1'; 'dry-run' = '1' }
+    $dry = (New-KeyPair 6>&1) -join "`n"
+    Assert ($dry -match 'would run: openssl genpkey' -and $dry -match 'ssh-keygen -y') 'Dry-run key output'
+    Assert (-not (Test-Path -LiteralPath $PrivateKey)) 'Dry-run created a key'
+    $PrivateKey = $savedKey
+    Assert ([IO.File]::ReadAllText($ConfigFile) -ceq $before) 'Dry-run changed the config'
     $Options = @{ alias = 'first' }; Remove-ConfigEntry
     $config = [IO.File]::ReadAllText($ConfigFile)
     Assert ($config -notmatch 'Host first\n' -and $config -match 'Host second\n') 'Wrong entry removed'

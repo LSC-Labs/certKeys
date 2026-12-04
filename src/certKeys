@@ -7,7 +7,7 @@
 #    1  == Command
 # 
 # **************************************************************
-Prog_Version=0.1.2.0
+Prog_Version=0.2.3.0
 
 source "$(dirname "${BASH_SOURCE[0]}")/LScriptLibV1.sh"
 
@@ -25,9 +25,16 @@ _initialize() {
     bSetAsDefaultKey=$( getArgumentSwitchValue "default"   "false"     )
     bForce=$(           getArgumentSwitchValue "force"         "0"     )
     if $(isTrueString "$bForce" ); then bForce="1"; else bForce="0"; fi
-    # Get the context - if a single switch - it is set to 1 - so ignore
-    strContextName=$(  getArgumentSwitchValue  "context" $(toLower "${HOSTNAME:-$(hostname)}") )
+    # --dry-run (parsed as switch "-dry-run") or -dry-run: show actions, change nothing
+    bDryRun=$(getArgumentSwitchValue "-dry-run" "$(getArgumentSwitchValue "dry-run" "0")")
+    if isTrueString "$bDryRun"; then bDryRun="1"; else bDryRun="0"; fi
+    [ "$bDryRun" = "1" ] && echo "[DRY-RUN] no files will be changed, questions use their default answer."
+    # Get the context (default: none) - if a single switch - it is set to 1 - so ignore
+    strContextName=$(  getArgumentSwitchValue  "context" "" )
     [[ ${strContextName} = "1" ]] && strContextName=""
+    # Key identity (e.g. the network name the computer belongs to) - default "id"
+    strKeyID=$(        getArgumentSwitchValue  "id"            ""      )
+    [[ ${strKeyID} = "1" ]] && strKeyID=""
 
     # Define some needed infos for the Key Locations
     # local strArgument="${strArlogrythm:-"RSA"}"
@@ -40,7 +47,7 @@ _initialize() {
     if $(isTrueString $bSetAsDefaultKey); then
         PrivateKeyFileName=${DefaultPrivateKeyFileName}
     else 
-        PrivateKeyFileName="id@${strContextName}_$(toLower "$strKeyAlgorithm")"
+        PrivateKeyFileName="$(_getKeyFileName "$strContextName" "$strKeyID" "$strKeyAlgorithm")"
     fi
     PublicKeyFileName_PEM="${PrivateKeyFileName}.pub.pem"
     PublicKeyFileName_SSH="${PrivateKeyFileName}.pub"
@@ -56,6 +63,57 @@ _initialize() {
 
 }
 
+# Build the key file name: "<id>@<context>_<algorithm>".
+# A missing part is replaced by "id"; without both the name is "id_<algorithm>".
+_getKeyFileName() {
+    local strContext=$1 strID=$2 strAlgorithm
+    strAlgorithm=$(toLower "$3")
+    if [ -z "$strContext" ] && [ -z "$strID" ]; then
+        echo "id_${strAlgorithm}"
+    else
+        echo "${strID:-id}@${strContext:-id}_${strAlgorithm}"
+    fi
+}
+
+# True for files created by certKeys (id* and <id>@<context>_<alg>[.pub[.pem]]).
+_isKeyFileName() {
+    local strName=${1##*/} strAlgorithm
+    strAlgorithm=$(toLower "$strKeyAlgorithm")
+    case "$strName" in
+        id*|*_"${strAlgorithm}"|*_"${strAlgorithm}".pub|*_"${strAlgorithm}".pub.pem) return 0 ;;
+    esac
+    return 1
+}
+
+# Dry-run support: files that would be created are remembered, so
+# subsequent steps behave as if they existed.
+tPlannedFiles=()
+_isDryRun() { [ "${bDryRun:-0}" = "1" ]; }
+_markPlanned() { _isDryRun && tPlannedFiles+=("$1"); return 0; }
+_exists() {
+    local strFile
+    [ -e "$1" ] && return 0
+    for strFile in "${tPlannedFiles[@]}"; do [ "$strFile" = "$1" ] && return 0; done
+    return 1
+}
+# Run a command, or only print it in dry-run mode.
+_do() {
+    if _isDryRun; then
+        printf '[DRY-RUN] would run:'; printf ' %q' "$@"; echo
+    else
+        "$@"
+    fi
+}
+# Ask a question; in dry-run mode the default answer is used without asking.
+_ask() {
+    if _isDryRun; then
+        printf '%s%s (dry-run: default answer)\n' "$1" "$2" >&2
+        echo "$2"
+    else
+        readKey "$@"
+    fi
+}
+
 # Write a common action title, so all output looks unique
 writeActionTitle() {
     echo -e "\n** ${1}"
@@ -63,10 +121,11 @@ writeActionTitle() {
 }
 
 _createKeyLocation() {
-    if [ ! -d "${KeyLocation}" ]; then
+    if [ ! -d "${KeyLocation}" ] && ! _exists "${KeyLocation}"; then
         echo "   ... generating ssh key location at : ${KeyLocation}" 
-        mkdir -p "${KeyLocation}"
-        chmod 700 "${KeyLocation}"
+        _do mkdir -p "${KeyLocation}"
+        _do chmod 700 "${KeyLocation}"
+        _markPlanned "${KeyLocation}"
     fi
 }
 
@@ -78,16 +137,16 @@ _generatePrivateKey() {
     _createKeyLocation
 
     trace "Calling: genpkey -algorithm $(toUpper "$strKeyAlgorithm") -pkeyopt rsa_keygen_bits:${strKeyBitLength} -out ${PrivateKeyFile}"
-    openssl genpkey -algorithm $(toUpper "$strKeyAlgorithm") -pkeyopt rsa_keygen_bits:${strKeyBitLength} -out "${PrivateKeyFile}" || return
-    chmod 600 "${PrivateKeyFile}"
+    _do openssl genpkey -algorithm "$(toUpper "$strKeyAlgorithm")" -pkeyopt "rsa_keygen_bits:${strKeyBitLength}" -out "${PrivateKeyFile}" || return
+    _do chmod 600 "${PrivateKeyFile}"
+    _markPlanned "${PrivateKeyFile}"
 }
 
 # Generate the public keys for PEM containers and for SSH actions
 # If no private key is in place, the user will be asked to generate one.
 _generatePublicKeys() {
-    if [ ! -e "${PrivateKeyFile}" ]; then
-        local strYN="N"
-        read -n 1 -p "... private key does not exist. Do you want to create now? [N/y] " strYN;
+    if ! _exists "${PrivateKeyFile}"; then
+        local strYN=$(_ask "... private key does not exist. Do you want to create now? [N/y] " "N" "[YNyn]")
         echo # - Insert a new line..
         # if the answer is yes... recursive call yourself.
         if [ "$(toLower "$strYN")" == "y" ]; then
@@ -95,12 +154,18 @@ _generatePublicKeys() {
             _generatePrivateKey "$@"
         fi
     fi
-    if [ -e "${PrivateKeyFile}" ]; then
+    if _exists "${PrivateKeyFile}"; then
         writeActionTitle "generating public key (PEM) to ${PublicKeyFile_PEM}"
-        openssl pkey -in "${PrivateKeyFile}" -pubout -out "${PublicKeyFile_PEM}"    
+        _do openssl pkey -in "${PrivateKeyFile}" -pubout -out "${PublicKeyFile_PEM}"
+        _markPlanned "${PublicKeyFile_PEM}"
         
         writeActionTitle "generating public key (SSH) to ${PublicKeyFile_SSH}"
-        ssh-keygen -y -f "${PrivateKeyFile}" > "${PublicKeyFile_SSH}" 
+        if _isDryRun; then
+            printf '[DRY-RUN] would run: ssh-keygen -y -f %q > %q\n' "${PrivateKeyFile}" "${PublicKeyFile_SSH}"
+        else
+            ssh-keygen -y -f "${PrivateKeyFile}" > "${PublicKeyFile_SSH}"
+        fi
+        _markPlanned "${PublicKeyFile_SSH}"
     else
         echo "[E] missing private key at ${PrivateKeyFile}"  
     fi 
@@ -116,11 +181,14 @@ _generateKeyPairs() {
 _makeCurrentKeysAsDefault() {
     if [ "${PrivateKeyFile}"  != "${DefaultPrivateKeyFile}" ]; then
         trace "copy ${PrivateKeyFile}          to ${DefaultPrivateKeyFile}"
-        cp "${PrivateKeyFile}"      "${DefaultPrivateKeyFile}"
+        _do cp "${PrivateKeyFile}"      "${DefaultPrivateKeyFile}"
         trace "copy ${PublicKeyFile_SSH}      to ${DefaultPublicKeyFile_SSH}"
-        cp "${PublicKeyFile_SSH}"   "${DefaultPublicKeyFile_SSH}"
+        _do cp "${PublicKeyFile_SSH}"   "${DefaultPublicKeyFile_SSH}"
         trace "copy ${PublicKeyFile_PEM}  to ${DefaultPublicKeyFile_PEM}"
-        cp "${PublicKeyFile_PEM}"   "${DefaultPublicKeyFile_PEM}"
+        _do cp "${PublicKeyFile_PEM}"   "${DefaultPublicKeyFile_PEM}"
+        _markPlanned "${DefaultPrivateKeyFile}"
+        _markPlanned "${DefaultPublicKeyFile_SSH}"
+        _markPlanned "${DefaultPublicKeyFile_PEM}"
     else
         echo "_makeCurrentKeysAsDefault() - no action, cause ${PrivateKeyFile} and ${DefaultPrivateKeyFile} are the same"
     fi
@@ -171,10 +239,10 @@ _removeConfigEntry() {
 
 # Function to create the public/private key for the user@hostname
 funcCreateKeys() {
-    if [ "${bForce:-0}" == "0" ]  && [ -e "${PrivateKeyFile}" ]; then
+    if [ "${bForce:-0}" == "0" ]  && _exists "${PrivateKeyFile}"; then
         echo "[W] Keyfile ${PrivateKeyFile} already exists."
         echo "    Either use the parameter -force to override, or override now..."
-        local strYN=$(readKey "... do you want to override the existing key ? [Y/n] " "Y" "[YNyn]")
+        local strYN=$(_ask "... do you want to override the existing key ? [Y/n] " "Y" "[YNyn]")
         # read -n 1 -p "... do you want to override the existing key ? [N/y] " strYN;
         echo # - Insert a new line..
         # if the answer is yes... recursive call yourself.
@@ -184,15 +252,15 @@ funcCreateKeys() {
     fi
 
     # When bForce = 1, or keyfile does not exist - generate the key
-    if [ "${bForce:-0}" == "1" ]  || [ ! -e "${PrivateKeyFile}" ]; then
+    if [ "${bForce:-0}" == "1" ]  || ! _exists "${PrivateKeyFile}"; then
         _generateKeyPairs "$@"
         # now the file must exist (!)
-        if [ -e "${PrivateKeyFile}" ]; then
-            if [ -e "${PublicKeyFile_SSH}" ] && [ -e "${PublicKeyFile_PEM}" ]; then
+        if _exists "${PrivateKeyFile}"; then
+            if _exists "${PublicKeyFile_SSH}" && _exists "${PublicKeyFile_PEM}"; then
                 echo -e "\n[I].. Keys are now in place..."
-                if [ ! -e "${DefaultPrivateKeyFile}" ]; then
+                if ! _exists "${DefaultPrivateKeyFile}"; then
                     echo "Currently there is no default key file in place ($DefaultPrivateKeyFileName)".
-                    local strYN=$(readKey "... do you want to make this key also your default key ? [Y/n] " "Y" "[YNyn]" )
+                    local strYN=$(_ask "... do you want to make this key also your default key ? [Y/n] " "Y" "[YNyn]" )
                     echo #
                     if [ "$(toUpper "$strYN")" == "Y" ]; then
                         _makeCurrentKeysAsDefault
@@ -209,7 +277,7 @@ funcCreateKeys() {
 }
 
 funcCreatePublicKeys() {
-    if [ -e "${PrivateKeyFile}" ]; then
+    if _exists "${PrivateKeyFile}"; then
         _generatePublicKeys "$@"
     else
         funcCreateKeys "$@"
@@ -218,11 +286,11 @@ funcCreatePublicKeys() {
 
 funcMakeKeyAsDefault() {
     echo "Making the current key \"${PrivateKeyFile}\" also the default key \"${DefaultPrivateKeyFile}\""
-    if [ ! -e "${PrivateKeyFile}" ];then
+    if ! _exists "${PrivateKeyFile}";then
         echo "[E] Private key file \"${PrivateKeyFile}\" does not exist..."
-    elif [ ! -e "${PublicKeyFile_PEM}" ];then
+    elif ! _exists "${PublicKeyFile_PEM}";then
         echo "[E] Public key file \"${PublicKeyFile_PEM}\" does not exist..."
-    elif [ ! -e "${PublicKeyFile_SSH}" ];then
+    elif ! _exists "${PublicKeyFile_SSH}";then
         echo "[E] Public key file \"${PublicKeyFile_SSH}\" does not exist..."
     else
         echo "... storing keys"
@@ -234,8 +302,8 @@ funcMakeKeyAsDefault() {
 # and create a config entry - if the user likes to do
 funcStoreKeyAt () {
     echo "... checking for public SSH key"
-    if [ ! -e "${PublicKeyFile_SSH}" ]; then
-        local strYN=$(readKey "... key does not exist, do you want to create the key now ? [N/y] " "N" "[YNyn]")
+    if ! _exists "${PublicKeyFile_SSH}"; then
+        local strYN=$(_ask "... key does not exist, do you want to create the key now ? [N/y] " "N" "[YNyn]")
         echo # - Insert a new line..
         # if the answer is yes... recursive call yourself.
         if [ "$(toLower "$strYN")" == "y" ]; then
@@ -243,15 +311,15 @@ funcStoreKeyAt () {
             _generatePublicKeys "$@"
         fi
     fi
-    if [ -e "${PublicKeyFile_SSH}" ]; then 
+    if _exists "${PublicKeyFile_SSH}"; then 
         if [ "${strTargetName}" == "" ]; then
             echo "[E] please specify a target with the switch -target like  otto@computer"
         else
             echo "... transfering public key to target (please authenticate if asked)"
             echo     "${PublicKeyFile_SSH} to ${strTargetName}"
             echo ""
-            ssh-copy-id -i "${PublicKeyFile_SSH}" "${strTargetName}"
-            local strYN=$(readKey "Create also a config entry for this target ? [Y/n] " "Y" "[YNyn]" )
+            _do ssh-copy-id -i "${PublicKeyFile_SSH}" "${strTargetName}"
+            local strYN=$(_ask "Create also a config entry for this target ? [Y/n] " "Y" "[YNyn]" )
             echo # - Insert a new line..
             if [ "$(toLower "$strYN")" == "y" ]; then
                 funcCreateConfigEntry
@@ -271,6 +339,19 @@ funcCreateConfigEntry() {
     _createKeyLocation
     trace " - HostAddress : $strTargetHostAddress  / $strTargetName "
     local strHostEntry=$(_getAliasName "${strTargetHostAddress}")
+    local strBlock="Host $strHostEntry
+     HostName      $strTargetHostAddress
+     IdentityFile  ~/.ssh/$PrivateKeyFileName"
+    [[ "${strUserID}" != "" ]] && strBlock="${strBlock}
+     User          $strUserID"
+    if _isDryRun; then
+        if [ -e "${strConfigFile}" ] && _hasConfigEntry "${strConfigFile}" "$strHostEntry"; then
+            echo "[DRY-RUN] would replace entry \"Host $strHostEntry\" in ${strConfigFile}"
+        fi
+        echo "[DRY-RUN] would append to ${strConfigFile}:"
+        printf '%s\n' "$strBlock" | sed 's/^/    /'
+        return 0
+    fi
     trace " - searching for entry \"^Host\s*$strHostEntry\" in ${strConfigFile}"
     if [ -e "${strConfigFile}" ]; then
         if  _hasConfigEntry "${strConfigFile}" "$strHostEntry" ; 
@@ -284,11 +365,7 @@ funcCreateConfigEntry() {
         touch "$strConfigFile"
         chmod 600 "$strConfigFile"
     fi
-    echo "Host $strHostEntry">>"${strConfigFile}"
-    echo "     HostName      $strTargetHostAddress">>"${strConfigFile}"
-    echo "     IdentityFile  ~/.ssh/$PrivateKeyFileName">>"${strConfigFile}"
-    [[ "${strUserID}" != "" ]] && echo "     User          $strUserID">>"${strConfigFile}"
-    echo "" >>"${strConfigFile}"
+    printf '%s\n\n' "$strBlock" >>"${strConfigFile}"
 }
 
 funcRemoveConfigEntry() {
@@ -302,7 +379,11 @@ funcRemoveConfigEntry() {
         trace " - searching for entry \"^Host\s*$strHostEntry\" in ${strConfigFile}"
         if  _hasConfigEntry "${strConfigFile}" "$strHostEntry" ; then
             trace "Removing entry $strHostEntry" 
-            _removeConfigEntry "${strConfigFile}" "$strHostEntry" 
+            if _isDryRun; then
+                echo "[DRY-RUN] would remove entry \"Host $strHostEntry\" from ${strConfigFile}"
+            else
+                _removeConfigEntry "${strConfigFile}" "$strHostEntry"
+            fi
         else
             echo "Config entry $strHostEntry not found in config file ($strConfigFile)"
         fi
@@ -366,7 +447,7 @@ funcGetPublicKey_SSH() {
     if [ -e "${PublicKeyFile_SSH}" ]; then
         local TargetLocation=${strTargetName:-"."}
         echo "Storing SSH key \"${PublicKeyFileName_SSH}\" to ${TargetLocation}"
-        cp -v "${PublicKeyFile_SSH}" "${TargetLocation}"
+        _do cp -v "${PublicKeyFile_SSH}" "${TargetLocation}"
     else   
         echo "[E] public ssh key ${PublicKeyFile_SSH} not found"
     fi
@@ -388,6 +469,11 @@ _syncConfigEntriesTo() {
     local strTargetConfig=$2
     local tempSource tempBlock strAlias
     [ -f "$strSourceConfig" ] || return 0
+    if _isDryRun; then
+        echo "[DRY-RUN] would merge these Host entries from ${strSourceConfig} into ${strTargetConfig}:"
+        tr -d '\r' < "$strSourceConfig" | awk 'tolower($1) == "host" { print "    " $2 }'
+        return 0
+    fi
     tempSource=$(mktemp) || return 1
     tempBlock=$(mktemp) || { rm -f "$tempSource"; return 1; }
     tr -d '\r' < "$strSourceConfig" > "$tempSource"
@@ -439,10 +525,10 @@ funcSyncKeysToWindows() {
     if [ -d ".ssh" ]; then
         if [ "$PWD/.ssh" != "$KeyLocation" ]; then
             echo "storing keys..."
-            for oFile in "${KeyLocation}"/id*
+            for oFile in "${KeyLocation}"/*
             do
-                [ -f "$oFile" ] || continue
-                cp -v "${oFile}" ".ssh/"
+                [ -f "$oFile" ] && _isKeyFileName "$oFile" || continue
+                _do cp -v "${oFile}" ".ssh/"
                 # chmod 600 "${KeyLocation}/id_rsa"
             done
             # _setAccessForFiles "600" ".ssh/id*"
@@ -474,14 +560,15 @@ funcSyncKeysFromWindows() {
         if [ "$PWD/.ssh" != "$KeyLocation" ]; then
             _createKeyLocation
             echo "storing keys..."
-            for oFile in .ssh/id*
+            for oFile in .ssh/*
             do
-                [ -f "$oFile" ] || continue
-                cp -v "${oFile}" "${KeyLocation}/"
-                # chmod 600 "${KeyLocation}/id_rsa"
+                [ -f "$oFile" ] && _isKeyFileName "$oFile" || continue
+                _do cp -v "${oFile}" "${KeyLocation}/"
+                case "$oFile" in
+                    *.pub|*.pub.pem) _do chmod 644 "${KeyLocation}/${oFile##*/}" ;;
+                    *)               _do chmod 600 "${KeyLocation}/${oFile##*/}" ;;
+                esac
             done
-            _setAccessForFiles "600" "$KeyLocation/id*"
-            _setAccessForFiles "644" "$KeyLocation/id*pub*"
 
             _syncConfigEntriesTo ".ssh/config" "${KeyLocation}/config"
 
@@ -549,19 +636,26 @@ funcShowHelp() {
 
     echo "Usage:"
     echo "------"
-    echo "certKeys \<Command\> [-force] [-default] [-context] [-algorithm] [-target] [-alias]"
+    echo "certKeys \<Command\> [-force] [-default] [-context] [-id] [-algorithm] [-target] [-alias] [--dry-run]"
     echo "certKeys -version : show the installed version and check GitHub for updates."
     echo ""
     echo "Switches (availability depends on the command):"
     echo "--------------------------------"
     echo " -force       *[1|0]  \"$(getArgumentSwitchValue "force" "0"   )\"   : replace the key/entry without asking." 
     echo ""
+    echo " --dry-run    *[1|0]  \"$(getArgumentSwitchValue "-dry-run" "0" )\"   : show what would be done, change nothing."
+    echo "                             Questions are answered with their default."
+    echo ""
     echo " -default     *[1|0]  \"$(getArgumentSwitchValue "default" "0" )\"   : use the default key/entry." 
     echo "                             Keys will use the default naming convention."
     echo ""
-    echo " -context    [string] \"$(getArgumentSwitchValue "context" "${HOSTNAME}" )\"   : key context."
-    echo "                             If set, the key has the format \"id@<context>_rsa\"."
-    echo "                             Default: the computer name. Ignored with -default."
+    echo " -context    [string] \"$(getArgumentSwitchValue "context" "" )\"   : key context."
+    echo "                             The key has the format \"<id>@<context>_rsa\";"
+    echo "                             a missing part becomes \"id\", without both: \"id_rsa\"."
+    echo "                             Default: no context (\"id_rsa\"). Ignored with -default."
+    echo ""
+    echo " -id         [string] \"$(getArgumentSwitchValue "id" "" )\"   : key identity, e.g. the network name."
+    echo "                             Without -id: \"id\". Ignored with -default."
     echo ""
     echo " -target     [string]  \"$(getArgumentSwitchValue "target" "" )\"   : target of the operation." 
     echo ""
@@ -573,35 +667,35 @@ funcShowHelp() {
     echo "                 The key is stored in ~/.ssh with the name \"${PrivateKeyFileName}\"."
     echo "                 If the key already exists, you will be prompted to use the -force param or to generate it know."
     echo "                 Also the public keys for PEM and SSH will be generated."
-    echo "      -context   Select the key context (default: computer name; ignored with -default)."
+    echo "      -context   Select the key context (default: none; ignored with -default)."
     echo ""
     echo "  createPublicKeys : Creates new public keys in format PEM and SSH"
     echo "                 If you lost the public keys, you can regenerate them with this call."
     echo "                 If no private key is in place, the private key will be generated first."
     echo "                 In this case, it is the same as if you are using the command \"createKeys\"."
-    echo "      -context   Select the key context (default: computer name; ignored with -default)."
+    echo "      -context   Select the key context (default: none; ignored with -default)."
     echo ""
     echo "  getPublicSSHKey : Copies the public SSH key."
     echo "                 The key is stored in the current location, or as defined in -target."
-    echo "      -context   Select the key context (default: computer name; ignored with -default)."
+    echo "      -context   Select the key context (default: none; ignored with -default)."
     echo "      -target    specify the location, where the key should be stored. Default is the current directory."
     echo ""
     echo "  makeKeyAsDefault : Copy this key to the default key for ssh."
     echo "                 Make the key \"${PrivateKeyFileName}\" also as your default key."
     echo "                 Existing \"${DefaultPrivateKeyFileName}\" (also the matching public keys) will be replaced."
-    echo "      -context   Select the key context (default: computer name; ignored with -default)."
+    echo "      -context   Select the key context (default: none; ignored with -default)."
     echo ""
     echo "  storeKeyAt   : The ssh key \"${PublicKeyFileName_SSH}\" will be transfered and stored at the target."
     echo "                 If the key does not exist, it will be created by using 'createKeys'"
     echo "                 A config entry will be created for the target to enable the access."
-    echo "      -context   Select the key context (default: computer name; ignored with -default)."
+    echo "      -context   Select the key context (default: none; ignored with -default)."
     echo "      -target    The target computer name / address. (Format userid@hostname.domain.com)"
     echo "      -alias     The alias name in the config file."
     echo "                 If not specified, the hostname part of the -target switch will be used.."           
     echo ""
     echo "  createConfigEntry : Create a config entry for simple ssh access."
     echo "                 The entry will be generated and will replace an existing one with the same alias"
-    echo "      -context   Select the key context (default: computer name; ignored with -default)."
+    echo "      -context   Select the key context (default: none; ignored with -default)."
     echo "      -target    The target computer name / address. (Format userid@hostname.domain.com)"
     echo "      -alias     The alias name in the config file."
     echo "                 If not specified, the hostname part of the -target switch will be used.."           

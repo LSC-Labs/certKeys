@@ -14,7 +14,8 @@ with tempfile.TemporaryDirectory(prefix='certKeys test ') as root:
         ('v'+version,'No newer release available.'),
         (version,'No newer release available.'),
         ('v0.0.0.0','No newer release available.'),
-        ('v0.1.10.0','Update available:'),
+        # Numeric, not lexical: x.y.(z+10) is newer than x.y.z.
+        ('v'+'.'.join(version.split('.')[:2]+[str(int(version.split('.')[2])+10),'0']),'Update available:'),
         ('v1.0.0.0','Update available:'),
     ]:
         version_env['MOCK_RELEASE']='{"tag_name": "'+tag+'"}'
@@ -45,6 +46,14 @@ with tempfile.TemporaryDirectory(prefix='certKeys test ') as root:
     run('help','-TRACE')
     assert 'No private keys found.' in run('list')
     assert not (home/'.ssh').exists(), 'Listing must not create the SSH directory'
+    dry=run('createKeys','-context','dry','-id','NetName','--dry-run')
+    assert '[DRY-RUN] would run: openssl genpkey' in dry and 'ssh-keygen -y' in dry
+    assert 'NetName@dry_rsa.pub.pem' in dry and 'id_rsa.pub.pem' in dry
+    # Without -context the key is the plain default key id_rsa.
+    dry=run('createKeys','--dry-run')
+    assert '-out '+str(home/'.ssh/id_rsa')+'\n' in dry.replace('\\ ',' ') and '@' not in dry.split('-out ')[1].split('\n')[0]
+    assert 'make this key also your default key' not in dry
+    assert not (home/'.ssh').exists(), 'Dry run must not create files'
     ssh_dir=home/'.ssh';ssh_dir.mkdir(mode=0o700)
     assert 'No private keys found.' in run('list')
     fixtures={
@@ -109,6 +118,13 @@ with tempfile.TemporaryDirectory(prefix='certKeys test ') as root:
     listing=run('list')
     assert str(key) in listing and str(context_key) in listing
     assert str(key)+'.pub' not in listing and str(context_key)+'.pub' not in listing
+    # An explicit id replaces the default "id"; without context only <id>_rsa remains.
+    run('createKeys','-context','linux-test','-id','NetName','-keybits','1024')
+    assert (home/'.ssh/NetName@linux-test_rsa').exists()
+    assert (home/'.ssh/NetName@linux-test_rsa.pub').exists()
+    assert (home/'.ssh/NetName@linux-test_rsa.pub.pem').exists()
+    run('createKeys','-id','NetName','-keybits','1024')
+    assert (home/'.ssh/NetName@id_rsa').exists()
     run('createPublicKeys','-context','linux-test')
     run('makeKeyAsDefault','-context','linux-test')
     assert key.read_bytes()==context_key.read_bytes()
@@ -133,6 +149,13 @@ with tempfile.TemporaryDirectory(prefix='certKeys test ') as root:
     assert 'hostname host-only.example\n' in parsed.stdout
     assert 'identityfile ~/.ssh/id@linux-test_rsa\n' in parsed.stdout
     assert config.read_text() in run('showConfig')
+    before=config.read_bytes()
+    dry=run('createConfigEntry','-target','dave@first.example','-alias','first','--dry-run')
+    assert 'would replace entry "Host first"' in dry and 'User          dave' in dry
+    assert 'would remove entry "Host first"' in run('removeConfigEntry','-alias','first','-dry-run')
+    default_before=key.read_bytes()
+    assert '[DRY-RUN] would run: cp' in run('makeKeyAsDefault','-id','NetName','--dry-run')
+    assert config.read_bytes()==before and key.read_bytes()==default_before
     run('removeConfigEntry','-alias','first')
     assert 'Host first\n' not in config.read_text() and 'Host second\n' in config.read_text()
     # Mock only OS detection; sync still runs against real temporary files.
@@ -160,8 +183,13 @@ with tempfile.TemporaryDirectory(prefix='certKeys test ') as root:
             assert not (pathlib.Path(root)/'.ssh').exists()
     env.update(TEST_SYSTEM='Linux',TEST_RELEASE='6.6.0-microsoft-standard-WSL2')
     windows=pathlib.Path(root)/'.ssh';windows.mkdir()
+    (home/'.ssh/known_hosts').write_text('example ssh-rsa AAAA\n')
+    assert '[DRY-RUN] would run: cp' in run('syncKeysToWindows','--dry-run')
+    assert not any(windows.iterdir()), 'Dry-run sync must not copy files'
     run('syncKeysToWindows')
     assert (windows/'id_rsa').exists()
+    assert (windows/'id@linux-test_rsa').exists() and (windows/'NetName@id_rsa.pub.pem').exists()
+    assert not (windows/'known_hosts').exists()
     before=(windows/'config').read_bytes()
     run('syncKeysFromWindows')
     assert (windows/'config').read_bytes()==before

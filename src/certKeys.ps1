@@ -1,14 +1,34 @@
 #requires -Version 5.1
 # Native Windows edition. Requires Windows OpenSSH Client and OpenSSL on PATH.
 # (c) 2024-2026 LSC Labs
-$Prog_Version = '0.1.2.0'
+$Prog_Version = '0.2.3.0'
 $ErrorActionPreference = 'Stop'
 
 function Test-TrueValue($Value) {
     return ([string]$Value).ToLowerInvariant() -notin @('', '0', 'false', 'no', 'n', '-')
 }
 
+function Test-DryRun { return Test-TrueValue $Options['dry-run'] }
+
+# Dry-run: files that would be created are remembered, so later steps behave as if they existed.
+function Get-PlannedPaths {
+    if ($null -eq $script:PlannedPaths) {
+        $script:PlannedPaths = New-Object 'System.Collections.Generic.HashSet[string]'
+    }
+    return ,$script:PlannedPaths
+}
+function Add-PlannedPath([string]$Path) { if (Test-DryRun) { [void](Get-PlannedPaths).Add($Path) } }
+function Test-PlannedPath([string]$Path) {
+    return (Test-Path -LiteralPath $Path) -or (Get-PlannedPaths).Contains($Path)
+}
+function Write-DryRun([string]$Message) { Write-Host "[DRY-RUN] would $Message" }
+
 function Read-Confirmation([string]$Message, [bool]$DefaultYes = $false) {
+    if (Test-DryRun) {
+        $answer = 'N'; if ($DefaultYes) { $answer = 'Y' }
+        Write-Host "$Message $answer (dry-run: default answer)"
+        return $DefaultYes
+    }
     $answer = Read-Host $Message
     if ([string]::IsNullOrEmpty($answer)) { return $DefaultYes }
     return $answer -match '^[yY]$'
@@ -51,18 +71,30 @@ function Set-KeyAccess([string]$Path, [bool]$Directory = $false) {
 }
 
 function Initialize-KeyDirectory {
+    if ((Get-PlannedPaths).Contains($KeyLocation)) { return }
     if (-not (Test-Path -LiteralPath $KeyLocation -PathType Container)) {
+        if (Test-DryRun) {
+            Write-DryRun "create directory $KeyLocation (access for current user only)"
+            Add-PlannedPath $KeyLocation
+            return
+        }
         [void][IO.Directory]::CreateDirectory($KeyLocation)
         Set-KeyAccess $KeyLocation $true
     }
 }
 
 function New-PublicKeys {
-    if (-not (Test-Path -LiteralPath $PrivateKey -PathType Leaf)) {
+    if (-not (Test-PlannedPath $PrivateKey)) {
         if (-not (Read-Confirmation 'Private key missing. Create it now? [N/y]')) {
             throw "Private key missing: $PrivateKey"
         }
         New-KeyPair
+        return
+    }
+    if (Test-DryRun) {
+        Write-DryRun "run: openssl pkey -in $PrivateKey -pubout -out $PrivateKey.pub.pem"
+        Write-DryRun "run: ssh-keygen -y -f $PrivateKey > $PrivateKey.pub"
+        Add-PlannedPath "$PrivateKey.pub.pem"; Add-PlannedPath "$PrivateKey.pub"
         return
     }
     Invoke-Native 'openssl' @('pkey', '-in', $PrivateKey, '-pubout', '-out', "$PrivateKey.pub.pem")
@@ -72,28 +104,42 @@ function New-PublicKeys {
 
 function New-KeyPair {
     Initialize-KeyDirectory
-    if ((Test-Path -LiteralPath $PrivateKey) -and -not (Test-TrueValue $Options['force'])) {
+    if ((Test-PlannedPath $PrivateKey) -and -not (Test-TrueValue $Options['force'])) {
         if (-not (Read-Confirmation "Overwrite existing key $PrivateKey ? [Y/n]" $true)) { return }
     }
-    # Restrict access before OpenSSL writes the private key, including when overwriting.
-    if (-not (Test-Path -LiteralPath $PrivateKey)) { Write-Utf8File $PrivateKey '' }
-    Set-KeyAccess $PrivateKey
-    Invoke-Native 'openssl' @('genpkey', '-algorithm', $Algorithm.ToUpperInvariant(),
-        '-pkeyopt', "rsa_keygen_bits:$KeyBits", '-out', $PrivateKey)
+    if (Test-DryRun) {
+        Write-DryRun "restrict access to $PrivateKey (current user only)"
+        Write-DryRun "run: openssl genpkey -algorithm $($Algorithm.ToUpperInvariant()) -pkeyopt rsa_keygen_bits:$KeyBits -out $PrivateKey"
+        Add-PlannedPath $PrivateKey
+    } else {
+        # Restrict access before OpenSSL writes the private key, including when overwriting.
+        if (-not (Test-Path -LiteralPath $PrivateKey)) { Write-Utf8File $PrivateKey '' }
+        Set-KeyAccess $PrivateKey
+        Invoke-Native 'openssl' @('genpkey', '-algorithm', $Algorithm.ToUpperInvariant(),
+            '-pkeyopt', "rsa_keygen_bits:$KeyBits", '-out', $PrivateKey)
+    }
     New-PublicKeys
-    Write-Output "Keys created: $PrivateKey"
-    if ($PrivateKey -ne $DefaultKey -and -not (Test-Path -LiteralPath $DefaultKey)) {
+    if (Test-DryRun) { Write-Output "Keys would be created: $PrivateKey" }
+    else { Write-Output "Keys created: $PrivateKey" }
+    if ($PrivateKey -ne $DefaultKey -and -not (Test-PlannedPath $DefaultKey)) {
         if (Read-Confirmation 'Make this key the default as well? [Y/n]' $true) { Copy-DefaultKeys }
     }
 }
 
 function Copy-DefaultKeys {
     foreach ($suffix in @('', '.pub', '.pub.pem')) {
-        if (-not (Test-Path -LiteralPath ($PrivateKey + $suffix) -PathType Leaf)) {
+        if (-not (Test-PlannedPath ($PrivateKey + $suffix))) {
             throw "Key file missing: $PrivateKey$suffix"
         }
     }
     if ($PrivateKey -eq $DefaultKey) { return }
+    if (Test-DryRun) {
+        foreach ($suffix in @('', '.pub', '.pub.pem')) {
+            Write-DryRun "copy $PrivateKey$suffix to $DefaultKey$suffix"
+            Add-PlannedPath ($DefaultKey + $suffix)
+        }
+        return
+    }
     if (-not (Test-Path -LiteralPath $DefaultKey)) { Write-Utf8File $DefaultKey '' }
     Set-KeyAccess $DefaultKey
     foreach ($suffix in @('', '.pub', '.pub.pem')) {
@@ -143,6 +189,11 @@ function Remove-HostBlock([string]$Text, [string]$EntryAlias) {
     return ($lines -join "`n").TrimEnd("`n")
 }
 
+function Test-HostBlock([string]$Text, [string]$EntryAlias) {
+    # A single space never matches an alias, so this compares against the unchanged text.
+    return (Remove-HostBlock $Text $EntryAlias) -cne (Remove-HostBlock $Text ' ')
+}
+
 function Set-ConfigText([string]$Text) {
     Initialize-KeyDirectory
     if (-not (Test-Path -LiteralPath $ConfigFile)) { Write-Utf8File $ConfigFile '' }
@@ -155,27 +206,47 @@ function Add-ConfigEntry {
     $entry = Get-EntryAlias
     $text = ''
     if (Test-Path -LiteralPath $ConfigFile) { $text = [IO.File]::ReadAllText($ConfigFile) }
+    $block = "Host $entry`n     HostName      $($targetParts.HostName)`n     IdentityFile  ~/.ssh/$KeyName`n"
+    if ($targetParts.User) { $block += "     User          $($targetParts.User)`n" }
+    if (Test-DryRun) {
+        if (Test-HostBlock $text $entry) {
+            Write-DryRun "replace entry `"Host $entry`" in $ConfigFile"
+        }
+        Write-DryRun "append to ${ConfigFile}:"
+        foreach ($line in ($block.TrimEnd("`n") -split "`n")) { Write-Host "    $line" }
+        return
+    }
     $text = Remove-HostBlock $text $entry
     if ($text) { $text += "`n`n" }
-    $text += "Host $entry`n     HostName      $($targetParts.HostName)`n     IdentityFile  ~/.ssh/$KeyName`n"
-    if ($targetParts.User) { $text += "     User          $($targetParts.User)`n" }
+    $text += $block
     Set-ConfigText $text
 }
 
 function Remove-ConfigEntry {
     $entry = Get-EntryAlias
     if (Test-Path -LiteralPath $ConfigFile) {
-        Set-ConfigText (Remove-HostBlock ([IO.File]::ReadAllText($ConfigFile)) $entry)
+        $text = [IO.File]::ReadAllText($ConfigFile)
+        if (Test-DryRun) {
+            if (Test-HostBlock $text $entry) { Write-DryRun "remove entry `"Host $entry`" from $ConfigFile" }
+            else { Write-Output "Config entry $entry not found in $ConfigFile" }
+            return
+        }
+        Set-ConfigText (Remove-HostBlock $text $entry)
     }
 }
 
 function Send-PublicKey {
     $targetParts = Get-TargetParts
-    if (-not (Test-Path -LiteralPath "$PrivateKey.pub")) {
+    if (-not (Test-PlannedPath "$PrivateKey.pub")) {
         if (-not (Read-Confirmation 'Public key missing. Create keys now? [N/y]')) {
             throw "Public key missing: $PrivateKey.pub"
         }
         New-PublicKeys
+    }
+    if (Test-DryRun) {
+        Write-DryRun "send $PrivateKey.pub via ssh to $($Options['target']) and add it to ~/.ssh/authorized_keys"
+        if (Read-Confirmation 'Create a local SSH config entry too? [Y/n]' $true) { Add-ConfigEntry }
+        return
     }
     # Windows has no ssh-copy-id. Send only the public key via SSH stdin.
     # The remote target uses a POSIX shell, as with the Bash edition's ssh-copy-id.
@@ -224,8 +295,9 @@ function Sync-Keys([bool]$ToWindows) {
     Initialize-KeyDirectory
     $sourceDir = $KeyLocation; $destinationDir = $other
     if ($ToWindows) { $sourceDir = $other; $destinationDir = $KeyLocation }
-    foreach ($file in (Get-ChildItem -LiteralPath $sourceDir -File -Filter 'id*')) {
+    foreach ($file in (Get-ChildItem -LiteralPath $sourceDir -File | Where-Object { Test-KeyFileName $_.Name })) {
         $destination = Join-Path $destinationDir $file.Name
+        if (Test-DryRun) { Write-DryRun "copy $($file.FullName) to $destination"; continue }
         if ($file.Name -notmatch '\.pub(?:\.pem)?$') {
             if (-not (Test-Path -LiteralPath $destination)) { Write-Utf8File $destination '' }
             Set-KeyAccess $destination
@@ -235,10 +307,28 @@ function Sync-Keys([bool]$ToWindows) {
     }
     $destinationConfig = Join-Path $destinationDir 'config'
     if (Test-Path -LiteralPath (Join-Path $sourceDir 'config')) {
+        if (Test-DryRun) {
+            Write-DryRun "merge Host entries from $(Join-Path $sourceDir 'config') into $destinationConfig"
+            return
+        }
         if (-not (Test-Path -LiteralPath $destinationConfig)) { Write-Utf8File $destinationConfig '' }
         Set-KeyAccess $destinationConfig
         Merge-Config (Join-Path $sourceDir 'config') $destinationConfig
     }
+}
+
+function Get-KeyFileName([string]$Context, [string]$KeyId, [string]$KeyAlgorithm) {
+    # "<id>@<context>_<algorithm>"; a missing part becomes "id", without both "id_<algorithm>".
+    if (-not $Context -and -not $KeyId) { return "id_$KeyAlgorithm" }
+    if (-not $KeyId) { $KeyId = 'id' }
+    if (-not $Context) { $Context = 'id' }
+    return "$KeyId@${Context}_$KeyAlgorithm"
+}
+
+function Test-KeyFileName([string]$Name) {
+    # id* files and <id>@<context>_<algorithm>[.pub[.pem]].
+    $suffix = [regex]::Escape("_$Algorithm")
+    return $Name -like 'id*' -or $Name -match "$suffix(?:\.pub(?:\.pem)?)?$"
 }
 
 function Show-Version {
@@ -304,10 +394,12 @@ function Show-PrivateKeys {
 
 function Show-Help {
     @'
-certKeys <command> [-context name] [-default [true|false]] [-algorithm rsa]
+certKeys <command> [-context name] [-id name] [-default [true|false]] [-algorithm rsa]
                    [-keybits 2048] [-target user@host|path] [-alias name]
-                   [-force [true|false]] [-trace [true|false]]
+                   [-force [true|false]] [-trace [true|false]] [--dry-run]
 certKeys -version                 Show installed version and check GitHub.
+--dry-run                         Show what would be done without changing anything;
+                                  questions are answered with their default.
 
 Commands (case-insensitive):
   createKeys                      Create private, SSH public and PEM public keys.
@@ -324,7 +416,8 @@ Commands (case-insensitive):
   syncKeysFromWindows             Copy Windows keys/config to other home.
   help                            Show help.
 
-Keys and config: %USERPROFILE%\.ssh. Default context: lowercase computer name.
+Keys and config: %USERPROFILE%\.ssh. Default: no context (id_rsa).
+Key name: <id>@<context>_rsa; a missing part becomes "id", without both id_rsa.
 Sync: use -target <other home directory> or run from that directory (must contain .ssh).
 Native Windows PowerShell 5.1+ or PowerShell 7; Windows OpenSSH and OpenSSL on PATH.
 storeKeyAt expects a Unix/POSIX SSH server. No local Bash, WSL or ssh-copy-id needed.
@@ -339,7 +432,8 @@ try {
         $item = [string]$args[$i]
         if ($item.StartsWith('-')) {
             $name = $item.Substring(1).ToLowerInvariant()
-            if ($name -notin @('version','context','default','algorithm','keybits','target','alias','force','trace')) {
+            if ($name -eq '-dry-run') { $name = 'dry-run' }
+            if ($name -notin @('version','context','id','default','algorithm','keybits','target','alias','force','trace','dry-run')) {
                 throw "Unknown parameter: $item"
             }
             $value = '1'
@@ -352,6 +446,7 @@ try {
     }
     if ($Options.ContainsKey('version')) { Show-Version; exit 0 }
     Write-Output "Key/Cert Helper Ver.:$Prog_Version (c) 2024 - LSC Labs"
+    if (Test-DryRun) { Write-Output '[DRY-RUN] no files will be changed, questions use their default answer.' }
     if ($Command -ieq 'help') { Show-Help; exit 0 }
     if ($env:OS -ne 'Windows_NT') { throw 'Use certKeys.ps1 on Windows; use certKeys on Unix.' }
     $KeyLocation = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.ssh'
@@ -364,13 +459,16 @@ try {
     $KeyBits = '2048'
     if ($Options['keybits']) { $KeyBits = [string]$Options['keybits'] }
     if ($KeyBits -notmatch '^\d+$' -or [int]$KeyBits -lt 1024) { throw 'Use an RSA key size of at least 1024 bits.' }
-    $context = $env:COMPUTERNAME.ToLowerInvariant()
+    $context = ''
     if ($Options.ContainsKey('context')) {
         $context = [string]$Options['context']
         if ($context -eq '1') { $context = '' }
     }
     if ($context -and $context -notmatch '^[a-zA-Z0-9_.-]+$') { throw 'Use a context without whitespace or path separators.' }
-    $KeyName = "id@${context}_$Algorithm"
+    $keyId = ''
+    if ($Options['id'] -and [string]$Options['id'] -ne '1') { $keyId = [string]$Options['id'] }
+    if ($keyId -and $keyId -notmatch '^[a-zA-Z0-9_.-]+$') { throw 'Use an id without whitespace, @ or path separators.' }
+    $KeyName = Get-KeyFileName $context $keyId $Algorithm
     if (Test-TrueValue $Options['default']) { $KeyName = "id_$Algorithm" }
     $PrivateKey = Join-Path $KeyLocation $KeyName
     $DefaultKey = Join-Path $KeyLocation "id_$Algorithm"
@@ -381,7 +479,8 @@ try {
         'getpublicsshkey' {
             $destination = '.'
             if ($Options['target']) { $destination = [string]$Options['target'] }
-            Copy-Item -LiteralPath "$PrivateKey.pub" -Destination $destination -Force
+            if (Test-DryRun) { Write-DryRun "copy $PrivateKey.pub to $destination" }
+            else { Copy-Item -LiteralPath "$PrivateKey.pub" -Destination $destination -Force }
         }
         'storekeyat' { Send-PublicKey }
         'createconfigentry' { Add-ConfigEntry }
